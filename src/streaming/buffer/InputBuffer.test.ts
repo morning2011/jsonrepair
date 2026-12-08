@@ -90,6 +90,48 @@ describe('InputBuffer', () => {
     expect(buffer.isEnd(10)).toBe(true)
     expect(buffer.isEnd(11)).toBe(true)
   })
+
+  test('should not split a UTF-16 surrogate pair when flushing', () => {
+    // 'a😀b' = a, high surrogate, low surrogate, b (indices 0..3).
+    // Flushing at position 2 would sever the pair; the flush must keep the
+    // high surrogate in the buffer instead.
+    const { buffer } = testInputBuffer('a😀b')
+
+    buffer.flush(2)
+    expect(buffer.currentBufferSize()).toBe(3) // 😀 (2 units) + b
+
+    // a single charAt yields one code unit; verify the pair itself is intact
+    expect(buffer.substring(1, 3)).toBe('😀')
+    expect(buffer.charAt(3)).toBe('b')
+
+    // the remaining text re-encodes to valid UTF-8 without replacement chars
+    expect(Buffer.from(buffer.substring(1, 4), 'utf8').toString('utf8')).toBe('😀b')
+  })
+
+  test('should flush normally when the boundary is not inside a surrogate pair', () => {
+    const { buffer } = testInputBuffer('a😀b')
+
+    buffer.flush(1) // cut right before the high surrogate: pair stays intact
+    expect(buffer.currentBufferSize()).toBe(3)
+    expect(buffer.substring(1, 3)).toBe('😀')
+
+    buffer.flush(3) // cut right after the low surrogate: safe
+    expect(buffer.currentBufferSize()).toBe(1)
+    expect(buffer.charAt(3)).toBe('b')
+  })
+
+  test('should preserve 3-byte Chinese characters through repeated flushes', () => {
+    const text = '中文测试'
+    const { buffer } = testInputBuffer(text)
+    buffer.close()
+
+    // Chinese characters are single UTF-16 units, so flushing per character
+    // never severs anything: verify indices stay consistent
+    for (let position = 1; position <= text.length; position++) {
+      buffer.flush(position)
+      expect(buffer.charAt(position)).toBe(text.charAt(position))
+    }
+  })
 })
 
 function testInputBuffer(text: string) {

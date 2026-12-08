@@ -1,4 +1,5 @@
 import { isWhitespace } from '../../utils/stringUtils.js'
+import { safeChunkEnd } from './surrogates.js'
 
 export interface OutputBuffer {
   push: (text: string) => void
@@ -29,10 +30,15 @@ export function createOutputBuffer({
 
   function flushChunks(minSize = bufferSize) {
     while (buffer.length >= minSize + chunkSize) {
-      const chunk = buffer.substring(0, chunkSize)
+      // Never split a UTF-16 surrogate pair: if the cut would separate a
+      // high surrogate from its low surrogate, include the complete pair in
+      // the emitted chunk so characters outside the Basic Multilingual Plane
+      // (emoji, ...) survive every chunk boundary.
+      const end = safeChunkEnd(buffer, chunkSize)
+      const chunk = buffer.substring(0, end)
       write(chunk)
-      offset += chunkSize
-      buffer = buffer.substring(chunkSize)
+      offset += end
+      buffer = buffer.substring(end)
     }
   }
 

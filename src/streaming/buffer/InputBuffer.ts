@@ -1,3 +1,5 @@
+import { isHighSurrogate, isLowSurrogate } from './surrogates.js'
+
 export interface InputBuffer {
   push: (chunk: string) => void
   flush: (position: number) => void
@@ -39,8 +41,22 @@ export function createInputBuffer(): InputBuffer {
       return
     }
 
-    buffer = buffer.substring(position - offset)
-    offset = position
+    let flushIndex = position - offset
+
+    // Never cut right between a UTF-16 surrogate pair: if the character being
+    // dropped is a leading (high) surrogate whose trailing (low) surrogate
+    // follows, keep it in the buffer so the pair stays intact.
+    if (
+      flushIndex > 0 &&
+      flushIndex < buffer.length &&
+      isHighSurrogate(buffer.charCodeAt(flushIndex - 1)) &&
+      isLowSurrogate(buffer.charCodeAt(flushIndex))
+    ) {
+      flushIndex--
+    }
+
+    buffer = buffer.substring(flushIndex)
+    offset += flushIndex
   }
 
   function charAt(index: number): string {
