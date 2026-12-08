@@ -1,3 +1,4 @@
+import { redundantClosersEnd } from '../utils/closingBrackets.js'
 import { JSONRepairError } from '../utils/JSONRepairError.js'
 import {
   isControlCharacter,
@@ -76,6 +77,8 @@ export function jsonrepairCore({
 
   let i = 0
   let iFlushed = 0
+  let inputClosed = false
+  let lookaheadUntil = 0
   const stack = createStack()
 
   function flushInputBuffer() {
@@ -96,6 +99,7 @@ export function jsonrepairCore({
   }
 
   function flush() {
+    inputClosed = true
     input.close()
 
     while (parse()) {
@@ -106,7 +110,43 @@ export function jsonrepairCore({
   }
 
   function parse(): boolean {
+    if (!inputClosed && input.currentLength() < lookaheadUntil) return false
     parseWhitespaceAndSkipComments()
+
+    if (
+      stack.caret === Caret.afterValue &&
+      (stack.type === StackType.object || stack.type === StackType.array)
+    ) {
+      // The closer run and its following key/value each get one buffer window.
+      // Bound pending lookahead even when input arrives one character at a time.
+      const limit = i + 2 * bufferSize
+      const available = Math.min(input.currentLength(), limit)
+      const end = redundantClosersEnd(
+        input,
+        i,
+        available,
+        stack.closingBracket,
+        inputClosed && available === input.currentLength()
+      )
+      if (end === null) {
+        if (available === limit) {
+          throw new Error(
+            'Index out of range, please configure a larger buffer size for closing-bracket lookahead'
+          )
+        }
+        // Avoid rescanning the same incomplete continuation on every tiny chunk.
+        lookaheadUntil = limit
+        return false
+      }
+      lookaheadUntil = 0
+      if (end > i) {
+        while (i < end) {
+          i++
+          parseWhitespaceAndSkipComments()
+        }
+        return true
+      }
+    }
 
     switch (stack.type) {
       case StackType.object: {
@@ -122,7 +162,12 @@ export function jsonrepairCore({
           case Caret.beforeValue:
             return parseValue() || parseRepairMissingObjectValue()
           case Caret.afterValue:
-            return parseObjectComma() || parseObjectEnd() || parseRepairObjectEndOrComma()
+            return (
+              skipEllipsis() ||
+              parseObjectComma() ||
+              parseObjectEnd() ||
+              parseRepairObjectEndOrComma()
+            )
           default:
             return false
         }
@@ -132,10 +177,15 @@ export function jsonrepairCore({
         switch (stack.caret) {
           case Caret.beforeValue:
             return (
-              skipEllipsis() || parseValue() || parseRepairTrailingComma() || parseRepairArrayEnd()
+              skipCharacter(',') ||
+              skipEllipsis() ||
+              parseValue() ||
+              parseRepairTrailingComma() ||
+              parseRepairArrayEnd()
             )
           case Caret.afterValue:
             return (
+              skipEllipsis() ||
               parseArrayComma() ||
               parseArrayEnd() ||
               parseRepairMissingComma() ||
@@ -267,6 +317,10 @@ export function jsonrepairCore({
         }
       }
 
+      while (j > i && isWhitespace(input, j - 1)) {
+        j--
+      }
+
       const symbol = input.substring(i, j)
       i = j
 
@@ -375,7 +429,16 @@ export function jsonrepairCore({
   function parseRepairObjectEndOrComma(): true {
     // repair missing object end and trailing comma
     if (input.charAt(i) === '{') {
-      output.stripLastOccurrence(',')
+      if (output.endsWithIgnoringWhitespace(',')) {
+        output.stripLastOccurrence(',')
+      }
+      output.insertBeforeLastWhitespace('}')
+      return stack.pop()
+    }
+
+    // repair missing object end before an array like {"a":1 [1]}: an array
+    // cannot be a key, so an inserted comma would be stripped again forever
+    if (input.charAt(i) === '[') {
       output.insertBeforeLastWhitespace('}')
       return stack.pop()
     }
@@ -408,8 +471,17 @@ export function jsonrepairCore({
   }
 
   function parseRepairMissingComma(): boolean {
-    // repair missing comma
-    if (!input.isEnd(i) && isStartOfValue(input.charAt(i))) {
+    // repair missing comma. The one-shot parser inserts a comma before any next
+    // value and lets parseValue decide; characters like ')' or ';' are ordinary
+    // unquoted-string content rather than structural delimiters, so route them
+    // into a value instead of closing the container and throwing later.
+    if (input.isEnd(i)) {
+      return false
+    }
+
+    const char = input.charAt(i)
+    const canStartUnquotedToken = !isUnquotedStringDelimiter(char) && !isQuote(char)
+    if (isStartOfValue(char) || char === '/' || canStartUnquotedToken) {
       output.insertBeforeLastWhitespace(',')
       return stack.update(Caret.beforeValue)
     }
@@ -424,7 +496,8 @@ export function jsonrepairCore({
   }
 
   function parseRepairNdJsonEnd(): boolean {
-    if (input.isEnd(i)) {
+    if (input.isEnd(i) || input.charAt(i) === '}' || input.charAt(i) === ']') {
+      // Root handling removes surplus closers after the synthetic array ends.
       output.push('\n]')
       return stack.pop()
     }
@@ -444,7 +517,18 @@ export function jsonrepairCore({
   function parseRootStart(): boolean {
     parseMarkdownCodeBlock(['```', '[```', '{```'])
 
-    return parseValue() || parseUnexpectedEnd()
+    if (parseValue()) {
+      return true
+    }
+
+    if (inputClosed) {
+      // Match the one-shot parser: when no root value can be parsed from the
+      // complete document, report an unexpected end at the total input length
+      // (the scanner may have advanced past it while skipping a stray comment).
+      throw new JSONRepairError('Unexpected end of json string', input.length())
+    }
+
+    return parseUnexpectedEnd()
   }
 
   function parseRootEnd(): boolean {
@@ -707,7 +791,7 @@ export function jsonrepairCore({
           return stack.update(Caret.afterValue)
         }
 
-        if (i === stopAtIndex) {
+        if (stopAtIndex !== -1 && i >= stopAtIndex) {
           // use the stop index detected in the first iteration, and repair end quote
           output.insertBeforeLastWhitespace('"')
 
@@ -841,16 +925,28 @@ export function jsonrepairCore({
             // repair a backslash escaped newline (like in Bash scripts)
             output.push('\\n')
             i += 2
+          } else if (stopAtIndex !== -1 && i + 1 === stopAtIndex) {
+            // repair invalid escape character: remove it — the escaped character
+            // is the delimiter the retry should stop at, so drop the backslash
+            // and let the stopAtIndex check above end the string there
+            i += 1
           } else {
             // repair invalid escape character: remove it
-            output.push(char)
+            if (isControlCharacter(char)) {
+              output.push(controlCharacters[char])
+            } else {
+              if (char !== '' && !isValidStringCharacter(char)) {
+                throwInvalidCharacter(char)
+              }
+              output.push(char)
+            }
             i += 2
           }
         } else {
           // handle regular characters
           const char = input.charAt(i)
 
-          if (char === '"' && input.charAt(i - 1) !== '\\') {
+          if (char === '"') {
             // repair unescaped double quote
             output.push(`\\${char}`)
             i++
@@ -1089,7 +1185,12 @@ export function jsonrepairCore({
   }
 
   function throwUnexpectedCharacter() {
-    throw new JSONRepairError(`Unexpected character ${JSON.stringify(input.charAt(i))}`, i)
+    const char = input.charAt(i)
+    // InputBuffer.charAt returns '' past the end of a closed buffer, whereas
+    // direct string indexing yields `undefined`; render it the same way so the
+    // error message matches the one-shot implementation.
+    const rendered = char === '' && i >= input.currentLength() ? 'undefined' : JSON.stringify(char)
+    throw new JSONRepairError(`Unexpected character ${rendered}`, i)
   }
 
   function throwUnexpectedEnd() {
