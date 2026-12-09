@@ -505,12 +505,14 @@ export function jsonrepairCore({
 
   function parseWhitespace(skipNewline: boolean): boolean {
     const _isWhiteSpace = skipNewline ? isWhitespace : isWhitespaceExceptNewline
+    const start = i
     let whitespace = ''
 
     while (true) {
       if (_isWhiteSpace(input, i)) {
-        whitespace += input.charAt(i)
-        i++
+        const end = scanWhitespaceRun(i, skipNewline)
+        whitespace += input.substring(i, end)
+        i = end
       } else if (isSpecialWhitespace(input, i)) {
         // repair special whitespace
         whitespace += ' '
@@ -525,7 +527,29 @@ export function jsonrepairCore({
       return true
     }
 
-    return false
+    return i > start
+  }
+
+  /**
+   * Scan a run of regular whitespace characters starting at `from`, up to (but
+   * excluding) the end of the buffered input. Copying the run in one go is much
+   * faster than appending the characters one by one, which matters for
+   * documents with deep indentation.
+   */
+  function scanWhitespaceRun(from: number, skipNewline: boolean): number {
+    let j = from
+
+    while (j < input.currentLength()) {
+      const code = input.charCodeAt(j)
+
+      if (code === 32 || code === 9 || code === 13 || (skipNewline && code === 10)) {
+        j++
+      } else {
+        break
+      }
+    }
+
+    return j
   }
 
   function parseComment(): boolean {
@@ -671,11 +695,12 @@ export function jsonrepairCore({
       // single quotes come from JavaScript for example, we assume it will have a correct single end quote too
       // otherwise, we will match any double-quote-like start with a double-quote-like end,
       // or any single-quote-like start with a single-quote-like end
-      const isEndQuote = isDoubleQuote(input.charAt(i))
+      const openChar = input.charAt(i)
+      const isEndQuote = isDoubleQuote(openChar)
         ? isDoubleQuote
-        : isSingleQuote(input.charAt(i))
+        : isSingleQuote(openChar)
           ? isSingleQuote
-          : isSingleQuoteLike(input.charAt(i))
+          : isSingleQuoteLike(openChar)
             ? isSingleQuoteLike
             : isDoubleQuoteLike
 
@@ -687,6 +712,25 @@ export function jsonrepairCore({
       i += openedByEntity && openEntity ? openEntity.length : 1
 
       while (true) {
+        // Fast path: copy a run of ordinary string characters in one go. This
+        // avoids the relatively expensive per-character handling below for the
+        // bulk of a typical string, which makes parsing large documents
+        // significantly faster. The run stops before every character that needs
+        // special treatment, so the behavior is identical to handling characters
+        // one by one.
+        const runEnd = scanPlainStringChars(i, stopAtDelimiter, stopAtIndex)
+        if (runEnd > i) {
+          output.push(input.substring(i, runEnd))
+          i = runEnd
+
+          if (skipEscapeChars) {
+            // repair: skipped escape character (nothing to do)
+            skipEscapeCharacter()
+          }
+
+          continue
+        }
+
         if (input.isEnd(i)) {
           // end of text, we have a missing quote somewhere
 
@@ -878,8 +922,58 @@ export function jsonrepairCore({
   }
 
   /**
-   * Repair concatenated strings like "hello" + "world", change this into "helloworld"
+   * Scan a run of plain characters inside a string, starting at `from`.
+   * Returns the absolute index of the first character that needs special
+   * handling (or the end of the input). The characters before that index are
+   * regular characters that can be pushed to the output unchanged.
    */
+  function scanPlainStringChars(
+    from: number,
+    stopAtDelimiter: boolean,
+    stopAtIndex: number
+  ): number {
+    let j = from
+    const limit = input.currentLength()
+
+    while (j !== stopAtIndex && j < limit) {
+      const code = input.charCodeAt(j)
+
+      if (
+        code === 34 || // double quote
+        code === 39 || // single quote
+        code === 96 || // backtick
+        code === 180 || // acute accent
+        code === 8216 || // left single quotation mark
+        code === 8217 || // right single quotation mark
+        code === 8220 || // left double quotation mark
+        code === 8221 || // right double quotation mark
+        code === 38 || // ampersand, start of a possible HTML entity
+        code === 92 || // backslash
+        code < 32 // control characters and invalid characters
+      ) {
+        break
+      }
+
+      if (
+        stopAtDelimiter &&
+        (code === 44 || // ,
+          code === 91 || // [
+          code === 93 || // ]
+          code === 47 || // /
+          code === 123 || // {
+          code === 125 || // }
+          code === 10 || // \n
+          code === 43) // +
+      ) {
+        break
+      }
+
+      j++
+    }
+
+    return j
+  }
+
   function parseConcatenatedString(): boolean {
     let parsed = false
 
@@ -914,7 +1008,7 @@ export function jsonrepairCore({
     let invalid = false
 
     if (input.charAt(i) === '-') {
-      num += input.charAt(i)
+      num = '-'
       i++
 
       if (!isDigit(input.charAt(i)) && atEndOfNumber()) {
@@ -927,9 +1021,10 @@ export function jsonrepairCore({
       invalid = true
     }
 
-    while (isDigit(input.charAt(i))) {
-      num += input.charAt(i)
-      i++
+    const digitsStart = i
+    i = scanDigits(i)
+    if (i > digitsStart) {
+      num += input.substring(digitsStart, i)
     }
 
     if (input.charAt(i) === '.') {
@@ -938,7 +1033,7 @@ export function jsonrepairCore({
         num += '0'
       }
 
-      num += input.charAt(i)
+      num += '.'
       i++
 
       if (!isDigit(input.charAt(i))) {
@@ -946,9 +1041,10 @@ export function jsonrepairCore({
         num += '0'
       }
 
-      while (isDigit(input.charAt(i))) {
-        num += input.charAt(i)
-        i++
+      const fractionStart = i
+      i = scanDigits(i)
+      if (i > fractionStart) {
+        num += input.substring(fractionStart, i)
       }
     }
 
@@ -971,9 +1067,10 @@ export function jsonrepairCore({
           num += '0'
         }
 
-        while (isDigit(input.charAt(i))) {
-          num += input.charAt(i)
-          i++
+        const exponentStart = i
+        i = scanDigits(i)
+        if (i > exponentStart) {
+          num += input.substring(exponentStart, i)
         }
       }
 
@@ -988,6 +1085,30 @@ export function jsonrepairCore({
     }
 
     return false
+  }
+
+  /**
+   * Scan a run of digits starting at `from`, in one go instead of character by
+   * character. Returns the index of the first character that is not a digit.
+   * When the run extends to the end of the buffered input while streaming, the
+   * caller reads that index next and gets the usual "Index out of range" error,
+   * matching the per-character behavior.
+   */
+  function scanDigits(from: number): number {
+    let j = from
+    const limit = input.currentLength()
+
+    while (j < limit) {
+      const code = input.charCodeAt(j)
+
+      if (code >= 48 && code <= 57) {
+        j++
+      } else {
+        break
+      }
+    }
+
+    return j
   }
 
   /**
@@ -1024,7 +1145,7 @@ export function jsonrepairCore({
 
     if (end !== null) {
       // first, go back to prevent getting trailing whitespaces in the string
-      while (isWhitespace(input, end - 1) && end > i) {
+      while (end > i && isWhitespace(input, end - 1)) {
         end--
       }
 
@@ -1047,13 +1168,42 @@ export function jsonrepairCore({
     // note that the symbol can end with whitespaces: we stop at the next delimiter
     // also, note that we allow strings to contain a slash / in order to support repairing regular expressions
     let j = start
-    while (
-      !input.isEnd(j) &&
-      !isUnquotedStringDelimiter(input.charAt(j)) &&
-      !isQuote(input.charAt(j)) &&
-      (!isKey || input.charAt(j) !== ':')
-    ) {
+
+    while (j < input.currentLength()) {
+      const code = input.charCodeAt(j)
+
+      if (
+        // unquoted string delimiters: , [ ] / { } \n +
+        code === 44 ||
+        code === 91 ||
+        code === 93 ||
+        code === 47 ||
+        code === 123 ||
+        code === 125 ||
+        code === 10 ||
+        code === 43 ||
+        // quote characters, including the special single and double quote variants
+        code === 34 ||
+        code === 39 ||
+        code === 96 ||
+        code === 180 ||
+        code === 8216 ||
+        code === 8217 ||
+        code === 8220 ||
+        code === 8221 ||
+        // stop at ":" when looking for a key
+        (isKey && code === 58)
+      ) {
+        break
+      }
+
       j++
+    }
+
+    if (j >= input.currentLength()) {
+      // preserve the streaming "Index out of range" error that the per-character
+      // implementation raised when the symbol extended past the buffer
+      input.isEnd(j)
     }
 
     return j > i ? j : null

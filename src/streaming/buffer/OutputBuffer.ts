@@ -48,7 +48,11 @@ export function createOutputBuffer({
 
   function push(text: string) {
     buffer += text
-    flushChunks()
+
+    // avoid a function call for the common case where the buffer is still small
+    if (buffer.length >= bufferSize + chunkSize) {
+      flushChunks()
+    }
   }
 
   function unshift(text: string) {

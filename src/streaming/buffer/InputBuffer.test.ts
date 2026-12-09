@@ -90,6 +90,71 @@ describe('InputBuffer', () => {
     expect(buffer.isEnd(10)).toBe(true)
     expect(buffer.isEnd(11)).toBe(true)
   })
+
+  test('should combine multiple pushed chunks', () => {
+    const buffer = createInputBuffer()
+    buffer.push('abc')
+    buffer.push('')
+    buffer.push('defg')
+    buffer.close()
+
+    expect(buffer.charAt(0)).toBe('a')
+    expect(buffer.charAt(2)).toBe('c')
+    expect(buffer.charAt(3)).toBe('d')
+    expect(buffer.charAt(6)).toBe('g')
+    expect(buffer.charCodeAt(3)).toBe('d'.charCodeAt(0))
+    expect(buffer.substring(1, 6)).toBe('bcdef')
+    expect(buffer.length()).toBe(7)
+    expect(buffer.currentLength()).toBe(7)
+  })
+
+  test('should read across many chunks', () => {
+    const buffer = createInputBuffer()
+    const chunks = ['ab', 'cd', 'ef', 'gh']
+    for (const chunk of chunks) {
+      buffer.push(chunk)
+    }
+    buffer.close()
+
+    const all = chunks.join('')
+    for (let index = 0; index < all.length; index++) {
+      expect(buffer.charAt(index)).toBe(all.charAt(index))
+      expect(buffer.charCodeAt(index)).toBe(all.charCodeAt(index))
+    }
+    expect(buffer.substring(1, 7)).toBe('bcdefg')
+    expect(buffer.substring(0, all.length)).toBe(all)
+  })
+
+  test('should flush while reading across chunks', () => {
+    const buffer = createInputBuffer()
+    buffer.push('ab')
+    buffer.push('cd')
+    buffer.push('ef')
+    buffer.flush(3)
+
+    expect(() => buffer.charAt(2)).toThrow(
+      /Index out of range, please configure a larger buffer size \(index: 2, offset: 3\)/
+    )
+    expect(buffer.charAt(3)).toBe('d')
+    expect(buffer.substring(3, 6)).toBe('def')
+    expect(buffer.currentBufferSize()).toBe(3)
+
+    buffer.push('gh')
+    expect(buffer.substring(3, 8)).toBe('defgh')
+    expect(() => buffer.substring(4, 9)).toThrow(
+      /Index out of range, please configure a larger buffer size \(index: 8\)/
+    )
+  })
+
+  test('should flush the middle of a chunk', () => {
+    const buffer = createInputBuffer()
+    buffer.push('abcdefgh')
+    buffer.flush(5)
+
+    expect(buffer.charAt(5)).toBe('f')
+    expect(buffer.charAt(7)).toBe('h')
+    expect(buffer.currentBufferSize()).toBe(3)
+  })
 })
 
 function testInputBuffer(text: string) {
