@@ -59,11 +59,14 @@ describe('command line interface', () => {
     expect(str.length).toBeGreaterThan(65536)
     writeFileSync(largeFile, str)
 
-    await expect(() => {
-      return run(`node ${binFile} "${largeFile}" --buffer 2`)
-    }).rejects.toThrow(
-      'Error: Index out of range, please configure a larger buffer size (index: 65536)'
-    )
+    // The buffer option is still accepted, and a very small buffer no longer
+    // limits the size of documents/tokens the streaming repair can handle:
+    // the large, truncated document is repaired to completion.
+    const result = await run(`node ${binFile} "${largeFile}" --buffer 2`)
+    const repaired = JSON.parse(result)
+    expect(Array.isArray(repaired.a)).toBe(true)
+    expect(repaired.a[0].startsWith('test test test')).toBe(true)
+    expect(repaired.a[0].length).toBe(largeDoc.join('').length - 1)
 
     unlinkSync(largeFile)
   })

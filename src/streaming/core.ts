@@ -27,6 +27,7 @@ import {
 } from '../utils/stringUtils.js'
 import { createInputBuffer } from './buffer/InputBuffer.js'
 import { createOutputBuffer } from './buffer/OutputBuffer.js'
+import { createRootFramer } from './framing.js'
 import { Caret, createStack, StackType } from './stack.js'
 
 const controlCharacters: { [key: string]: string } = {
@@ -74,6 +75,18 @@ export function jsonrepairCore({
     chunkSize
   })
 
+  // Keep the start of the repaired stream in a hold until the root framing is
+  // decided: a newline-delimited sequence is wrapped in an array and needs the
+  // `[\n` prefix *before* the first record's output. Holding the head makes
+  // that prepend always possible, even when the first record is many
+  // megabytes and its repaired output has already been fully generated.
+  output.beginHold()
+
+  // Coalesce arbitrary input chunks into complete root records so that long
+  // records (and the tokens inside them) are parsed as complete units, keeping
+  // peak memory proportional to the largest single record.
+  const framer = createRootFramer()
+
   let i = 0
   let iFlushed = 0
   const stack = createStack()
@@ -85,9 +98,7 @@ export function jsonrepairCore({
     }
   }
 
-  function transform(chunk: string) {
-    input.push(chunk)
-
+  function runParseLoop() {
     while (i < input.currentLength() - bufferSize && parse()) {
       // loop until there is nothing more to process
     }
@@ -95,7 +106,26 @@ export function jsonrepairCore({
     flushInputBuffer()
   }
 
+  function feedSegment(segment: string) {
+    input.push(segment)
+    runParseLoop()
+  }
+
+  function transform(chunk: string) {
+    const segments = framer.push(chunk)
+    for (const segment of segments) {
+      feedSegment(segment)
+    }
+  }
+
   function flush() {
+    // Push the final unsegmented tail without a bounded parse pass: once the
+    // input is closed the parser treats the end as EOF and applies its
+    // truncated-document repairs instead of hitting a buffer frontier.
+    for (const segment of framer.finish()) {
+      input.push(segment)
+    }
+
     input.close()
 
     while (parse()) {
@@ -465,6 +495,11 @@ export function jsonrepairCore({
       }
 
       output.unshift('[\n')
+
+      // The array opening is now part of the held head; release the first
+      // record to the downstream writer and continue with the normal
+      // moving-window output for the remaining records.
+      output.commitHold()
 
       return stack.push(StackType.ndJson, Caret.beforeValue)
     }
@@ -862,8 +897,34 @@ export function jsonrepairCore({
             if (!isValidStringCharacter(char)) {
               throwInvalidCharacter(char)
             }
-            output.push(char)
-            i++
+
+            if (!skipEscapeChars) {
+              // Fast path: batch a run of verbatim characters that the loop
+              // would otherwise push one at a time. The emitted bytes are
+              // identical; this keeps allocation churn (and therefore peak
+              // memory and time) linear even for multi-megabyte strings.
+              let j = i + 1
+              while (j < input.currentLength() && (stopAtIndex === -1 || j < stopAtIndex)) {
+                const c = input.charAt(j)
+                if (
+                  isEndQuote(c) ||
+                  c === '"' ||
+                  c === '\\' ||
+                  c === '&' ||
+                  isControlCharacter(c) ||
+                  !isValidStringCharacter(c) ||
+                  (stopAtDelimiter && isUnquotedStringDelimiter(c))
+                ) {
+                  break
+                }
+                j++
+              }
+              output.push(input.substring(i, j))
+              i = j
+            } else {
+              output.push(char)
+              i++
+            }
           }
         }
 

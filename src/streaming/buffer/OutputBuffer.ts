@@ -11,6 +11,20 @@ export interface OutputBuffer {
   stripLastOccurrence: (textToStrip: string, stripRemainingText?: boolean) => void
   insertBeforeLastWhitespace: (textToInsert: string) => void
   endsWithIgnoringWhitespace: (char: string) => boolean
+
+  /**
+   * Start a framing hold: while active, generated output is accumulated
+   * without being written downstream, so the very beginning of the document
+   * (for example the opening `[` of an NDJSON array wrapper) can still be
+   * prepended even after a large first record was fully repaired.
+   */
+  beginHold: () => void
+  /**
+   * Release a framing hold: the accumulated output (including any prepended
+   * frame prefix) is written downstream in `chunkSize` pieces and the buffer
+   * returns to its normal moving-window behaviour.
+   */
+  commitHold: () => void
 }
 
 export interface OutputBufferOptions {
@@ -27,16 +41,60 @@ export function createOutputBuffer({
   let buffer = ''
   let offset = 0
 
+  // Framing hold state. While `hold` is true, chunks that the moving window
+  // would write downstream are instead kept in `holdChunks`, so the live
+  // `buffer` stays small (bounded by the window) even when the held first
+  // record is many megabytes. `holdPrefix` carries the frame prefix (the
+  // opening `[\n`) that must precede every held byte.
+  let hold = false
+  const holdChunks: string[] = []
+  let holdPrefix = ''
+
   function flushChunks(minSize = bufferSize) {
     while (buffer.length >= minSize + chunkSize) {
       const chunk = buffer.substring(0, chunkSize)
-      write(chunk)
+      if (hold) {
+        holdChunks.push(chunk)
+      } else {
+        write(chunk)
+      }
       offset += chunkSize
       buffer = buffer.substring(chunkSize)
     }
   }
 
+  /**
+   * Deliver the internally compacted hold head (frame prefix first, then the
+   * chunks the moving window already split off) to the downstream writer.
+   * The live `buffer` stays as the active tail and the buffer returns to its
+   * normal moving-window behaviour, without ever materializing the whole held
+   * record as one string.
+   */
+  function releaseHoldHead() {
+    // The compacted hold chunks were already counted in `offset` when the
+    // moving window split them off; only the frame prefix (added via unshift)
+    // is not part of that accounting.
+    if (holdPrefix.length > 0) {
+      write(holdPrefix)
+      offset += holdPrefix.length
+      holdPrefix = ''
+    }
+
+    for (const chunk of holdChunks) {
+      write(chunk)
+    }
+    holdChunks.length = 0
+    hold = false
+  }
+
   function flush() {
+    if (hold) {
+      // End of input while still holding (a single document, no NDJSON
+      // transition): deliver the compacted head, then let the normal flush
+      // write the remaining live tail.
+      releaseHoldHead()
+    }
+
     flushChunks(0)
 
     if (buffer.length > 0) {
@@ -46,12 +104,37 @@ export function createOutputBuffer({
     }
   }
 
+  function beginHold() {
+    hold = true
+    holdChunks.length = 0
+    holdPrefix = ''
+  }
+
+  function commitHold() {
+    if (!hold) {
+      return
+    }
+
+    // The NDJSON frame prefix and the whole first root value are the held
+    // head; release it in the already-compacted chunks and continue with the
+    // normal windowed output for the remaining records.
+    releaseHoldHead()
+    flushChunks(0)
+  }
+
   function push(text: string) {
     buffer += text
     flushChunks()
   }
 
   function unshift(text: string) {
+    if (hold) {
+      // The frame prefix must be at the very front of the held head, ahead
+      // of the chunks already compacted into `holdChunks`.
+      holdPrefix = text + holdPrefix
+      return
+    }
+
     if (offset > 0) {
       throw new Error(`Cannot unshift: ${flushedMessage}`)
     }
@@ -146,7 +229,10 @@ export function createOutputBuffer({
 
     stripLastOccurrence,
     insertBeforeLastWhitespace,
-    endsWithIgnoringWhitespace
+    endsWithIgnoringWhitespace,
+
+    beginHold,
+    commitHold
   }
 }
 
