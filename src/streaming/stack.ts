@@ -1,7 +1,8 @@
 export enum Caret {
   beforeValue = 'beforeValue',
   afterValue = 'afterValue',
-  beforeKey = 'beforeKey'
+  beforeKey = 'beforeKey',
+  afterKey = 'afterKey'
 }
 
 export enum StackType {

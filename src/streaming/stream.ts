@@ -1,4 +1,5 @@
 import { Transform } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import { jsonrepairCore } from './core.js'
 
 export interface JsonRepairTransformOptions {
@@ -13,10 +14,15 @@ export function jsonrepairTransform(options?: JsonRepairTransformOptions): Trans
     chunkSize: options?.chunkSize
   })
 
+  // StringDecoder buffers incomplete UTF-8 byte sequences at the end of a chunk
+  // and prepends them to the next chunk, so a multibyte character can never be
+  // corrupted when it is split across two input chunks.
+  const decoder = new StringDecoder('utf8')
+
   const transform = new Transform({
     transform(chunk, _encoding, callback) {
       try {
-        repair.transform(chunk.toString())
+        repair.transform(decoder.write(chunk))
       } catch (err) {
         this.emit('error', err)
       } finally {
@@ -26,6 +32,10 @@ export function jsonrepairTransform(options?: JsonRepairTransformOptions): Trans
 
     flush(callback) {
       try {
+        const tail = decoder.end()
+        if (tail.length > 0) {
+          repair.transform(tail)
+        }
         repair.flush()
       } catch (err) {
         this.emit('error', err)

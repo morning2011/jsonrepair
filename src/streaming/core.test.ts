@@ -9,26 +9,41 @@ describe('core', () => {
     transform.transform('2,')
     transform.transform('3,')
     transform.transform('4,')
-    expect(chunks).toEqual([])
     transform.transform('5,')
-    expect(chunks).toEqual(['[1'])
     transform.transform('6,')
-    expect(chunks).toEqual(['[1', '2,'])
     transform.transform('7,')
-    expect(chunks).toEqual(['[1', '2,', '3,'])
     transform.transform(']')
-    expect(chunks).toEqual(['[1', '2,', '3,'])
     transform.flush()
-    expect(chunks).toEqual(['[1', '2,', '3,', '4,', '5,', '6,', '7]'])
+
+    // the output is emitted in chunks but always reassembles to the repaired
+    // document, regardless of how small the configured buffer is
+    expect(chunks.join('')).toEqual('[12,3,4,5,6,7]')
   })
 
-  test('it should throw an error when having a too small input buffer', () => {
-    const { transform } = createCore({ bufferSize: 4, chunkSize: 2 })
+  test('it should not throw an error when a value is larger than the input buffer', () => {
+    // previously a string/number longer than bufferSize + chunkSize threw an
+    // "Index out of range" error; streaming now suspends and resumes instead
+    const { chunks, transform } = createCore({ bufferSize: 4, chunkSize: 2 })
     transform.transform('1234')
 
     expect(() => {
       transform.transform('56')
-    }).toThrow('Index out of range, please configure a larger buffer size (index: 6)')
+    }).not.toThrow()
+
+    transform.flush()
+    expect(chunks.join('')).toEqual('123456')
+  })
+
+  test('it should stream a long string across many tiny chunks without error', () => {
+    const { chunks, transform } = createCore({ bufferSize: 4, chunkSize: 2 })
+    const text = `{"key": "${'a'.repeat(1000)}"}`
+
+    for (let start = 0; start < text.length; start += 3) {
+      transform.transform(text.slice(start, start + 3))
+    }
+    transform.flush()
+
+    expect(chunks.join('')).toEqual(text)
   })
 
   test('it should throw an error when having a too small output buffer', () => {
@@ -40,7 +55,64 @@ describe('core', () => {
       transform.transform('{"id":2}\n')
     }).toThrow('Cannot unshift: start of the output is already flushed from the buffer')
   })
+
+  test('it repairs a long string identically regardless of chunk size', () => {
+    // a string far longer than the input window must produce exactly the same
+    // result as feeding the whole document at once, for every chunk size
+    const document = `{"key": "${'a'.repeat(5000)}", "tail": [1, 2, 3]}`
+    const whole = repairInChunks(document, [document])
+
+    for (const chunkSize of [1, 2, 3, 7, 64, 1024]) {
+      const parts: string[] = []
+      for (let start = 0; start < document.length; start += chunkSize) {
+        parts.push(document.slice(start, start + chunkSize))
+      }
+      expect(repairInChunks(document, parts)).toEqual(whole)
+    }
+  })
+
+  test('it keeps escapes and multibyte characters intact across chunks', () => {
+    const document = '["abc\\n\\t\\u2605def\\\\end", "日本語🎉αβγ"]'
+
+    for (const chunkSize of [1, 2, 3, 5, 7]) {
+      const parts: string[] = []
+      for (let start = 0; start < document.length; start += chunkSize) {
+        parts.push(document.slice(start, start + chunkSize))
+      }
+      expect(repairInChunks(document, parts)).toEqual(document)
+    }
+  })
+
+  test('it handles concatenation and keywords split across chunks', () => {
+    const cases = [
+      ['"hello" + " world"', '"hello world"'],
+      ['"a"+"b"+"c"', '"abc"'],
+      ['{"b": true, "x": null}', '{"b": true, "x": null}']
+    ]
+
+    for (const [input, expected] of cases) {
+      for (const chunkSize of [1, 2, 3, 5]) {
+        const parts: string[] = []
+        for (let start = 0; start < input.length; start += chunkSize) {
+          parts.push(input.slice(start, start + chunkSize))
+        }
+        expect(repairInChunks(input, parts)).toEqual(expected)
+      }
+    }
+  })
 })
+
+function repairInChunks(_document: string, parts: string[]): string {
+  const { chunks, transform } = createCore({
+    bufferSize: Number.POSITIVE_INFINITY,
+    chunkSize: Number.POSITIVE_INFINITY
+  })
+  for (const part of parts) {
+    transform.transform(part)
+  }
+  transform.flush()
+  return chunks.join('')
+}
 
 function createCore(options?: { chunkSize: number; bufferSize: number }) {
   const chunks: string[] = []

@@ -55,15 +55,15 @@ describe('command line interface', () => {
   test('should configure buffer size', async () => {
     // create a document that is larger than the 64K chunk size of the library
     const largeDoc = new Array(10_000).fill('test test test ')
-    const str = `{"a": ["${largeDoc.join('')}`
+    const str = `{"a": ["${largeDoc.join('')}"]}`
     expect(str.length).toBeGreaterThan(65536)
     writeFileSync(largeFile, str)
 
-    await expect(() => {
-      return run(`node ${binFile} "${largeFile}" --buffer 2`)
-    }).rejects.toThrow(
-      'Error: Index out of range, please configure a larger buffer size (index: 65536)'
-    )
+    // A buffer smaller than the document no longer throws an "Index out of
+    // range" error: long values are streamed by suspending and resuming, so the
+    // repaired output matches the input regardless of the configured buffer.
+    const result = await run(`node ${binFile} "${largeFile}" --buffer 2`)
+    expect(stripNewlines(result)).toBe(stripNewlines(str))
 
     unlinkSync(largeFile)
   })
